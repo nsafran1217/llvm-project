@@ -60,3 +60,25 @@ define i64 @load8_volatile_align1(ptr %p) {
   %v = load volatile i64, ptr %p, align 1
   ret i64 %v
 }
+
+; The halfword at the start of the doubleword is read with ld2, which steps
+; its address on to the doubleword's last byte. Its memory operand stays at
+; the halfword: placed at the stepped address, the load would claim byte
+; alignment, and legalizing it again would not end.
+
+define i64 @load8_align2_stack_offset6() {
+; CHECK-LABEL: load8_align2_stack_offset6:
+; CHECK:       adds [[ADDR:r[0-9]+]] = 46, {{r[0-9]+}} ;;
+; CHECK:       ld2 [[LO:r[0-9]+]] = [[[ADDR]]], 7
+; CHECK:       and [[HIADDR:r[0-9]+]] = -8, [[ADDR]] ;;
+; CHECK-NEXT:  ld8 [[HI:r[0-9]+]] = [[[HIADDR]]] ;;
+; CHECK-NEXT:  shl [[HIPART:r[0-9]+]] = [[HI]], {{r[0-9]+}} ;;
+; CHECK-NEXT:  or r8 = [[LO]], [[HIPART]]
+  %buf = alloca [64 x i8], align 8
+  call void @use(ptr %buf)
+  %p = getelementptr i8, ptr %buf, i64 46
+  %v = load i64, ptr %p, align 2
+  ret i64 %v
+}
+
+declare void @use(ptr)

@@ -10831,12 +10831,19 @@ static MachinePointerInfo InferPointerInfo(const MachinePointerInfo &Info,
 /// MachinePointerInfo to getLoad or getStore when it has "FI+Cst".
 static MachinePointerInfo InferPointerInfo(const MachinePointerInfo &Info,
                                            SelectionDAG &DAG, SDValue Ptr,
-                                           SDValue OffsetOp) {
-  // If the 'Offset' value isn't a constant, we can't handle this.
-  if (ConstantSDNode *OffsetNode = dyn_cast<ConstantSDNode>(OffsetOp))
-    return InferPointerInfo(Info, DAG, Ptr, OffsetNode->getSExtValue());
-  if (OffsetOp.isUndef())
+                                           SDValue OffsetOp,
+                                           ISD::MemIndexedMode AM) {
+  // An unindexed or post-indexed access is at Ptr: a post-indexed one steps
+  // Ptr by the offset only after it.
+  if (OffsetOp.isUndef() || AM == ISD::POST_INC || AM == ISD::POST_DEC)
     return InferPointerInfo(Info, DAG, Ptr);
+  // A pre-indexed access is at Ptr moved by the offset. If the 'Offset' value
+  // isn't a constant, we can't handle this.
+  if (ConstantSDNode *OffsetNode = dyn_cast<ConstantSDNode>(OffsetOp)) {
+    int64_t Offset = OffsetNode->getSExtValue();
+    return InferPointerInfo(Info, DAG, Ptr,
+                            AM == ISD::PRE_DEC ? -Offset : Offset);
+  }
   return Info;
 }
 
@@ -10855,7 +10862,7 @@ SDValue SelectionDAG::getLoad(ISD::MemIndexedMode AM, ISD::LoadExtType ExtType,
   // If we don't have a PtrInfo, infer the trivial frame index case to simplify
   // clients.
   if (PtrInfo.V.isNull())
-    PtrInfo = InferPointerInfo(PtrInfo, *this, Ptr, Offset);
+    PtrInfo = InferPointerInfo(PtrInfo, *this, Ptr, Offset, AM);
 
   TypeSize Size = MemVT.getStoreSize();
   MachineFunction &MF = getMachineFunction();
@@ -11118,7 +11125,7 @@ SDValue SelectionDAG::getLoadVP(
   // If we don't have a PtrInfo, infer the trivial frame index case to simplify
   // clients.
   if (PtrInfo.V.isNull())
-    PtrInfo = InferPointerInfo(PtrInfo, *this, Ptr, Offset);
+    PtrInfo = InferPointerInfo(PtrInfo, *this, Ptr, Offset, AM);
 
   TypeSize Size = MemVT.getStoreSize();
   MachineFunction &MF = getMachineFunction();
