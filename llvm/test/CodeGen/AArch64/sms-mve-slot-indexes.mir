@@ -1,0 +1,72 @@
+# RUN: llc -verify-machineinstrs -mtriple=aarch64 -mcpu=neoverse-n1 -run-pass=pipeliner \
+# RUN:   -aarch64-enable-pipeliner -pipeliner-mve-cg -o - %s | FileCheck %s
+
+# The first inner loop computes a count that is used after it, so the MVE
+# expander merges it into a new register, which has no live interval yet. The
+# second loop runs that many times, and the instructions the target inserts to
+# check its trip count read the register. The third loop reads it too, and the
+# pipeliner's register pressure filter computes its live interval, for which
+# all of its uses must have slot indexes.
+
+# CHECK-LABEL: name: func
+# CHECK:       [[COUNT:%[0-9]+]]:gpr64 = PHI %{{[0-9]+}}, %bb.2, %{{[0-9]+}}, %bb.{{[0-9]+}}
+# CHECK:       dead $xzr = SUBSXrr %{{[0-9]+}}, [[COUNT]], implicit-def $nzcv
+# CHECK-NEXT:  %{{[0-9]+}}:gpr64common = CSINCXr
+# CHECK:       MADDXrrr %{{[0-9]+}}, [[COUNT]], $xzr
+
+---
+name:            func
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $x0, $x1, $x2, $x3, $d0
+    %0:gpr64sp = COPY $x0
+    %1:gpr64 = COPY $x1
+    %2:gpr64sp = COPY $x2
+    %3:gpr64all = COPY $xzr
+    %4:fpr64 = COPY $d0
+    %5:gpr64common = COPY $x3
+
+  bb.1:
+    %50:gpr64common = PHI %5, %bb.0, %51, %bb.5
+
+  bb.2:
+    %10:gpr64common = PHI %3, %bb.1, %11, %bb.2
+    %12:gpr64 = PHI %3, %bb.1, %13, %bb.2
+    %14:gpr64 = LDRXroX %0, %10, 0, 1 :: (load (s64))
+    %13:gpr64 = ADDXrr %12, %14
+    %11:gpr64common = ADDXri %10, 1, 0
+    dead $xzr = SUBSXrr %11, %1, implicit-def $nzcv
+    Bcc 1, %bb.2, implicit $nzcv
+    B %bb.3
+
+  bb.3:
+    %20:gpr64common = PHI %3, %bb.2, %21, %bb.3
+    %22:fpr64 = PHI %4, %bb.2, %23, %bb.3
+    %24:fpr64 = LDRDroX %0, %20, 0, 1 :: (load (s64))
+    %23:fpr64 = nofpexcept FADDDrr %22, %24, implicit $fpcr
+    %21:gpr64common = ADDXri %20, 1, 0
+    dead $xzr = SUBSXrr %21, %13, implicit-def $nzcv
+    Bcc 1, %bb.3, implicit $nzcv
+    B %bb.4
+
+  bb.4:
+    %30:gpr64common = PHI %3, %bb.3, %31, %bb.4
+    %32:gpr64 = LDRXroX %0, %30, 0, 1 :: (load (s64))
+    %33:gpr64 = MADDXrrr %32, %13, $xzr
+    %34:gpr64 = ADDXrr %33, %13
+    STRXroX %34, %2, %30, 0, 1 :: (store (s64))
+    %31:gpr64common = ADDXri %30, 1, 0
+    dead $xzr = SUBSXrr %31, %13, implicit-def $nzcv
+    Bcc 1, %bb.4, implicit $nzcv
+    B %bb.5
+
+  bb.5:
+    %51:gpr64common = SUBSXri %50, 1, 0, implicit-def $nzcv
+    Bcc 1, %bb.1, implicit $nzcv
+    B %bb.6
+
+  bb.6:
+    $d0 = COPY %23
+    RET_ReallyLR implicit $d0
+...

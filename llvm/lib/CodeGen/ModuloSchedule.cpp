@@ -2267,6 +2267,12 @@ void ModuloScheduleExpanderMVE::generatePipelinedLoop() {
 
   calcNumUnroll();
 
+  // The branches of these blocks are replaced below. Unindex them first, as
+  // their memory may be reused for new instructions.
+  for (MachineBasicBlock *MBB : {OrigPreheader, OrigKernel})
+    for (MachineInstr &MI : MBB->terminators())
+      LIS.RemoveMachineInstrFromMaps(MI);
+
   Check = MF.CreateMachineBasicBlock(OrigKernel->getBasicBlock());
   Prolog = MF.CreateMachineBasicBlock(OrigKernel->getBasicBlock());
   NewKernel = MF.CreateMachineBasicBlock(OrigKernel->getBasicBlock());
@@ -2314,6 +2320,15 @@ void ModuloScheduleExpanderMVE::generatePipelinedLoop() {
   generateProlog(PrologVRMap);
   generateKernel(PrologVRMap, KernelVRMap, LastStage0Insts);
   generateEpilog(KernelVRMap, EpilogVRMap, LastStage0Insts);
+
+  // Index the branches and what the target inserted to compute their
+  // conditions. These use registers from outside the loop, whose intervals
+  // may be recomputed when a later loop is pipelined.
+  for (MachineBasicBlock *MBB : {OrigPreheader, Check, Prolog, NewKernel,
+                                 Epilog, NewPreheader, OrigKernel, NewExit})
+    for (MachineInstr &MI : *MBB)
+      if (!MI.isDebugInstr() && LIS.isNotInMIMap(MI))
+        LIS.InsertMachineInstrInMaps(MI);
 }
 
 /// Replace MI's use operands according to the maps.
