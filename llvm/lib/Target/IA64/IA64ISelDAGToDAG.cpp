@@ -46,6 +46,7 @@ public:
 
   void Select(SDNode *Node) override;
   void PreprocessISelDAG() override;
+  bool splitCompareChains();
   void PostprocessISelDAG() override;
 
   bool SelectInlineAsmMemoryOperand(const SDValue &Op,
@@ -387,6 +388,12 @@ bool IA64DAGToDAGISel::appendChainCompare(SDValue LHS, SDValue RHS,
   return true;
 }
 
+// The most compares in one chain. Every register that a chain's compares
+// read is live at its pseudo, so an AND or OR of tens of them, as a test that
+// many fields agree, uses up the general registers and fails to allocate.
+// PreprocessISelDAG splits a longer one into groups of at most this many.
+static constexpr unsigned MaxChainCompares = 8;
+
 // Select an AND or OR of integer compares, through further ANDs or ORs of the
 // same kind, as one compare followed by parallel compares that accumulate
 // into its predicates. The combining nodes and compares must have no other
@@ -412,6 +419,11 @@ bool IA64DAGToDAGISel::selectCompareChain(SDNode *Node) {
         return false;
     }
   }
+  // Beyond the most, leave this node an AND or OR: the groups that
+  // PreprocessISelDAG made of its compares are selected after it, and take
+  // chains of their own.
+  if (Compares.size() > MaxChainCompares)
+    return false;
 
   SDLoc DL(Node);
   SmallVector<SDValue, 12> Ops;
@@ -519,7 +531,7 @@ bool IA64DAGToDAGISel::selectBranchChain(SDNode *Node) {
   for (SDNode *Compare : Compares)
     if (SDNode *V = NaTTested(Compare); !V || !Read.contains(V))
       Kept.push_back(Compare);
-  if (Kept.size() < 2)
+  if (Kept.size() < 2 || Kept.size() > MaxChainCompares)
     return false;
 
   SDLoc DL(Node);
@@ -569,7 +581,7 @@ bool IA64DAGToDAGISel::selectSelectChain(SDNode *Node) {
                           Ops, 2, HasPlain))
     return false;
   unsigned Count = 1;
-  while (IsInner(Next)) {
+  while (Count < MaxChainCompares && IsInner(Next)) {
     // The value this select gives when its compare would end the chain
     // there, and the one it gives otherwise.
     SDValue Ends = Next.getOperand(And ? 3 : 2);
@@ -1195,13 +1207,69 @@ void IA64DAGToDAGISel::Select(SDNode *Node) {
   SelectCode(Node);
 }
 
+// Rebuild an AND or OR of more compares than one chain takes, through further
+// ANDs or ORs of the same kind with no other users, as the same operation on
+// groups of at most MaxChainCompares of them, in their order. Each group is
+// then selected as a chain, and the results are combined.
+bool IA64DAGToDAGISel::splitCompareChains() {
+  bool Changed = false;
+  for (SDNode &Node : make_early_inc_range(CurDAG->allnodes())) {
+    unsigned Opcode = Node.getOpcode();
+    if ((Opcode != ISD::AND && Opcode != ISD::OR) ||
+        Node.getValueType(0) != MVT::i64 || Node.use_empty())
+      continue;
+    // Only the top of a tree: one combined into another is part of it.
+    if (Node.hasOneUse() && Node.user_begin()->getOpcode() == Opcode)
+      continue;
+    SmallVector<SDValue, 16> Compares;
+    SmallVector<SDNode *, 16> Worklist = {&Node};
+    bool Takes = true;
+    while (Takes && !Worklist.empty()) {
+      SDNode *N = Worklist.pop_back_val();
+      // Last operand first onto the worklist, so compares come out in order.
+      for (SDValue Op : reverse(N->ops())) {
+        if (!Op.hasOneUse()) {
+          Takes = false;
+          break;
+        }
+        if (Op.getOpcode() == Opcode)
+          Worklist.push_back(Op.getNode());
+        else if (Op.getOpcode() == ISD::SETCC)
+          Compares.push_back(Op);
+        else {
+          Takes = false;
+          break;
+        }
+      }
+    }
+    if (!Takes || Compares.size() <= MaxChainCompares)
+      continue;
+    SDLoc DL(&Node);
+    SmallVector<SDValue, 4> Groups;
+    for (unsigned I = 0; I < Compares.size(); I += MaxChainCompares) {
+      SDValue Group = Compares[I];
+      for (unsigned J = I + 1; J < std::min<size_t>(I + MaxChainCompares,
+                                                    Compares.size());
+           ++J)
+        Group = CurDAG->getNode(Opcode, DL, MVT::i64, Group, Compares[J]);
+      Groups.push_back(Group);
+    }
+    SDValue Top = Groups[0];
+    for (SDValue Group : drop_begin(Groups))
+      Top = CurDAG->getNode(Opcode, DL, MVT::i64, Top, Group);
+    CurDAG->ReplaceAllUsesOfValueWith(SDValue(&Node, 0), Top);
+    Changed = true;
+  }
+  return Changed;
+}
+
 // A sign-extended field shifted right differs from the same field shifted
 // arithmetically only in the top bits, which are zero in one and copies of
 // the sign in the other. When every user is an AND whose other operand has
 // those bits clear, the combiner prefers the logical shift, but only the
 // arithmetic one is a single extr.
 void IA64DAGToDAGISel::PreprocessISelDAG() {
-  bool Changed = false;
+  bool Changed = splitCompareChains();
   for (SDNode &Node : make_early_inc_range(CurDAG->allnodes())) {
     unsigned Amount;
     if (Node.getValueType(0) != MVT::i64 ||
