@@ -1,0 +1,95 @@
+# RUN: llc -mtriple=ia64-unknown-linux-gnu \
+# RUN:   -run-pass=ia64-insert-stops,ia64-pack-groups -verify-machineinstrs \
+# RUN:   -o - %s | FileCheck %s
+
+# The packing reorders the epilogue's group. The IMPLICIT_DEF emits nothing,
+# but it gives r33 to the move after it, and it stays before the move.
+
+# CHECK-LABEL: name: undef_phi_input
+# CHECK:      $r33 = IMPLICIT_DEF
+# CHECK-NEXT: $r8 = ADDS 0, killed $r33, $p0
+# CHECK:      BR_RET
+
+# The compare that reads r34 moves above the stores that the IMPLICIT_DEF
+# preceded, and it goes along.
+
+# CHECK-LABEL: name: read_later
+# CHECK:      $r34 = IMPLICIT_DEF
+# CHECK-NEXT: CMP_EQi 0, killed $r34
+
+# The KILL of r14 moves with the instruction it followed, which moves above
+# the one that the IMPLICIT_DEF of r14 preceded: the IMPLICIT_DEF goes first.
+
+# CHECK-LABEL: name: kill_later
+# CHECK:      $r14 = IMPLICIT_DEF
+# CHECK-NEXT: KILL killed renamable $r14
+
+---
+name: undef_phi_input
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r35, $r36, $r37
+
+    $r9 = ADDS 0, $r0, $p0
+    renamable $r33 = IMPLICIT_DEF
+    $r8 = ADDS 0, killed $r33, $p0
+    $b0 = frame-destroy MOV_BR killed $r36, 0, $p0
+    $ar65 = frame-destroy MOV_AR_RESTORE killed $r37, $p0
+    $ar64 = frame-destroy MOV_AR_RESTORE killed $r35, $p0
+    BR_RET $b0, 0, 1, 0, $p0, implicit killed $r8, implicit killed $r9
+...
+---
+name: read_later
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r35
+
+    renamable $r14 = ADDS 16, renamable $r35, $p0
+    renamable $r15 = ADDS 8, killed renamable $r35, $p0
+    renamable $r34 = IMPLICIT_DEF
+    renamable $r33 = IMPLICIT_DEF
+    ST8 $r0, killed renamable $r14, 0, $p0 :: (store (s64))
+    ST4 killed renamable $r15, $r0, 0, $p0 :: (store (s32))
+    $p6, $p7 = CMP_EQi 0, $r34, $p0
+    BR_COND %bb.2, 2, 0, 0, $p6
+
+  bb.1:
+    liveins: $r33
+    $r8 = LD8 killed $r33, 0, $p0 :: (load (s64))
+    BR_RET $b0, 0, 1, 0, $p0, implicit killed $r8
+
+  bb.2:
+    BR_RET $b0, 0, 1, 0, $p0
+...
+---
+name: kill_later
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r12, $r35
+
+    renamable $r14 = IMPLICIT_DEF
+    $r18 = ADDS 224, $r12, $p0
+    $r40 = ADDS 0, $r0, $p0
+    KILL killed renamable $r14
+    renamable $r48 = MOVL 25769803776, $p0
+    renamable $r49 = ADDL 8, $r0, $p0
+    renamable $r15 = ADDS 480, $r12, $p0
+    renamable $r14 = ADDS 464, $r12, $p0
+    renamable $r17 = ADDS 8, killed $r18, $p0
+    renamable $r16 = ADDS 504, $r12, $p0
+    ST8 killed renamable $r17, renamable $r48, 0, $p0 :: (store (s64))
+    $p7, $p6 = TBIT_Z $r35, 0, $p0
+    BR_COND %bb.2, 2, 0, 0, $p6
+
+  bb.1:
+    liveins: $r14, $r15, $r16, $r40, $r48, $r49
+    BR_RET $b0, 0, 1, 0, $p0
+
+  bb.2:
+    BR_RET $b0, 0, 1, 0, $p0
+...

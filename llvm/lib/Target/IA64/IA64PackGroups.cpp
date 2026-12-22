@@ -957,10 +957,18 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
 
     // The block as items, and its groups as ranges of them that may be
     // reordered. Instructions that emit no code move with the one they
-    // follow.
+    // follow, except from an IMPLICIT_DEF on, which gives a register to what
+    // reads it after: those move with the one they precede, and are kept in
+    // Attached ahead of a null that separates them from the others. An
+    // IMPLICIT_DEF also goes in ahead of whatever came after it and touches
+    // its register first in the new order, a KILL among them. Each one is
+    // kept with the index of the item it preceded, and each item with its
+    // own, in the order before any reordering.
     SmallVector<Item> Items;
     SmallVector<SmallVector<MachineInstr *, 1>> Attached;
-    SmallVector<MachineInstr *, 1> Leading;
+    SmallVector<MachineInstr *, 1> Leading, Pending;
+    SmallVector<std::pair<MachineInstr *, unsigned>, 1> ImplicitDefs;
+    DenseMap<const MachineInstr *, unsigned> OldIndex;
     SmallVector<std::pair<unsigned, unsigned>> Groups;
     unsigned GroupStart = 0;
     bool Movable = true;
@@ -972,6 +980,12 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
       Movable = true;
     };
     for (MachineInstr &MI : MBB) {
+      if (MI.isImplicitDef())
+        ImplicitDefs.push_back({&MI, Items.size()});
+      if (MI.isImplicitDef() || (emitsNothing(MI) && !Pending.empty())) {
+        Pending.push_back(&MI);
+        continue;
+      }
       if (emitsNothing(MI)) {
         (Items.empty() ? Leading : Attached.back()).push_back(&MI);
         continue;
@@ -993,8 +1007,12 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
         }
       }
       bool Stop = MI.getAsmPrinterFlag(IA64::StopAfter);
+      OldIndex[&MI] = Items.size();
       Items.push_back(MakeItem(MI, Units));
-      Attached.emplace_back();
+      Attached.emplace_back(Pending.begin(), Pending.end());
+      if (!Pending.empty())
+        Attached.back().push_back(nullptr);
+      Pending.clear();
       Movable &= !pinsGroup(MI);
       if (Stop)
         EndGroup();
@@ -1340,16 +1358,43 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
     if (Reordered) {
       // Rebuild the block in the new order, with the stop after each group.
       auto Append = [&](MachineInstr *MI) { MBB.splice(MBB.end(), &MBB, MI); };
-      for (MachineInstr *MI : Leading)
+      SmallPtrSet<MachineInstr *, 4> Placed;
+      // Place MI, which came after the IMPLICIT_DEFs that preceded item
+      // Slot of the old order and those before.
+      auto Place = [&](MachineInstr *MI, std::optional<unsigned> Slot) {
+        if (Placed.contains(MI))
+          return;
+        if (Slot && !MI->isImplicitDef())
+          for (auto [Def, Before] : ImplicitDefs) {
+            Register Reg = Def->getOperand(0).getReg();
+            if (Before <= *Slot && !Placed.contains(Def) &&
+                (MI->readsRegister(Reg, &TRI) ||
+                 MI->modifiesRegister(Reg, &TRI))) {
+              Placed.insert(Def);
+              Append(Def);
+            }
+          }
+        Placed.insert(MI);
         Append(MI);
+      };
+      for (MachineInstr *MI : Leading)
+        Place(MI, std::nullopt);
       for (auto [It, Rest] : zip(Items, Attached)) {
         It.MI->clearAsmPrinterFlag(IA64::StopAfter);
         if (It.Stop)
           It.MI->setAsmPrinterFlag(IA64::StopAfter);
-        Append(It.MI);
-        for (MachineInstr *MI : Rest)
-          Append(MI);
+        unsigned Slot = OldIndex.lookup(It.MI);
+        auto After = find(Rest, nullptr);
+        for (MachineInstr *MI : make_range(Rest.begin(), After))
+          Place(MI, Slot);
+        Place(It.MI, Slot);
+        if (After != Rest.end())
+          ++After;
+        for (MachineInstr *MI : make_range(After, Rest.end()))
+          Place(MI, Slot);
       }
+      for (MachineInstr *MI : Pending)
+        Place(MI, Items.size());
       // The last read of a register may now be another one.
       if (MF.getProperties().hasTracksLiveness())
         recomputeLivenessFlags(MBB);
