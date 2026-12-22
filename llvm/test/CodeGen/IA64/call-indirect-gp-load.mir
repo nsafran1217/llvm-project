@@ -1,0 +1,44 @@
+# RUN: llc -mtriple=ia64 -run-pass=postrapseudos -verify-machineinstrs \
+# RUN:   -o - %s | FileCheck %s
+
+# A call through a function descriptor loads the callee's gp straight into
+# r1 rather than copying it there, when the gp is loaded last.
+
+# CHECK-LABEL: name: plain
+# CHECK:      $r1 = LD8 killed $r16, 0, $p0
+# CHECK-NEXT: $b6 = MOV_BR killed $r14, 0, $p0
+# CHECK-NEXT: $b0 = BR_CALL_B killed $b6
+
+# A check load of a speculative load reads the register that load wrote, and
+# must write it too: the gp is copied to r1.
+
+# CHECK-LABEL: name: check
+# CHECK:      $r17 = CHECK_LD_GR killed $r16, killed $r17, 754, 0
+# CHECK:      $b6 = MOV_BR killed $r14, 0, $p0
+# CHECK-NEXT: $r1 = ADDS 0, killed $r17, $p0
+# CHECK-NEXT: $b0 = BR_CALL_B killed $b6
+
+---
+name: plain
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r14, $r16, $r32
+
+    $r17 = LD8 killed $r16, 0, $p0 :: (load (s64))
+    CALL_IND killed $r14, killed $r17, killed $r32, csr_ia64_call, implicit-def dead $b0, implicit-def dead $b6, implicit-def dead $r1, implicit-def $r12
+    BR_RET $b0, 0, 1, 0, $p0
+...
+---
+name: check
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r14, $r15, $r16, $r32
+
+    $r17 = SPEC_LD_GR $r16, 754, 0 :: (load (s64))
+    ST2 killed $r15, $r0, 0, $p0 :: (store (s16))
+    $r17 = CHECK_LD_GR killed $r16, killed $r17, 754, 0 :: (load (s64))
+    CALL_IND killed $r14, killed $r17, killed $r32, csr_ia64_call, implicit-def dead $b0, implicit-def dead $b6, implicit-def dead $r1, implicit-def $r12
+    BR_RET $b0, 0, 1, 0, $p0
+...

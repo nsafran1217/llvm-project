@@ -693,8 +693,11 @@ static bool defineGPDirectly(MachineInstr &Call, const MachineOperand &GP,
       return false;
     if (I.modifiesRegister(Reg, &TRI)) {
       MachineOperand &Def = I.getOperand(0);
+      // A tied definition, as of a check load, which reads the value its
+      // speculative load left in GP, must stay in the register it reads.
       if (!Def.isReg() || !Def.isDef() || Def.getReg() != Reg ||
-          Def.isImplicit() || TII.isPredicated(I) || !I.mayLoad())
+          Def.isImplicit() || Def.isTied() || TII.isPredicated(I) ||
+          !I.mayLoad())
         return false;
       // The load may read either register, but defines only GP.
       for (const MachineOperand &MO : I.operands())
