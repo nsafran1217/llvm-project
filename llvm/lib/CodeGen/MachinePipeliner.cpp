@@ -1233,9 +1233,13 @@ bool SUnitWithMemInfo::getUnderlyingObjects() {
   MemOpOffset = MM->getOffset();
   llvm::getUnderlyingObjects(MemOpValue, UnderlyingObjs);
 
-  // TODO: A no alias scope may be valid only in a single iteration. In this
-  // case we need to peel off it like LoopAccessAnalysis does.
+  // These tags only decide dependences between iterations. A no-alias scope
+  // may hold only within one: the loads and stores of a memcpy inlined into
+  // the loop do not overlap each other, but a load may read what the copy in
+  // the iteration before stored. Unlike LoopAccessAnalysis we cannot tell
+  // which scopes those are, so drop them all. TBAA holds in every iteration.
   AATags = MM->getAAInfo();
+  AATags.Scope = AATags.NoAlias = nullptr;
   return true;
 }
 
