@@ -1,0 +1,31 @@
+# RUN: llc -mtriple=ia64-unknown-linux-gnu -run-pass=ia64-hoist-load-uses \
+# RUN:   -verify-machineinstrs -o - %s | FileCheck %s
+
+# The or reads the loaded value, so it moves above the store over what was
+# loaded. It also reads for the last time r15, which the store stores: the
+# store now kills r15 in its place.
+
+# CHECK-LABEL: name: store_reads_too
+# CHECK:      $r16 = LD8 $r14, 0, $p0
+# CHECK-NEXT: $r16 = OR $r15, killed $r16, $p0
+# CHECK-NEXT: ST8 killed $r14, killed $r15, 0, $p0
+# CHECK-NEXT: ST4 killed $r33, killed $r16, 0, $p0
+
+--- |
+  define void @store_reads_too(ptr %p, ptr %q, ptr %r) {
+    ret void
+  }
+...
+---
+name: store_reads_too
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r14, $r15, $r33
+
+    $r16 = LD8 $r14, 0, $p0 :: (load (s64) from %ir.p)
+    ST8 killed $r14, $r15, 0, $p0 :: (store (s64) into %ir.p)
+    $r16 = OR killed $r15, killed $r16, $p0
+    ST4 killed $r33, killed $r16, 0, $p0 :: (store (s32) into %ir.r)
+    BR_RET $b0, 0, 1, 0, $p0
+...

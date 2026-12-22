@@ -152,7 +152,22 @@ bool IA64HoistLoadUses::runOnMachineFunction(MachineFunction &MF) {
       }
       if (!Use)
         continue;
+      MachineBasicBlock::iterator OldNext = std::next(Use->getIterator());
       MBB.splice(S, &MBB, Use);
+      // Use may read for the last time a register that the instructions it
+      // now goes before read too, as the store reads the loaded value it
+      // stores. The last of them kills it instead.
+      for (MachineOperand &MO : Use->operands()) {
+        if (!MO.isReg() || !MO.isUse() || !MO.isKill())
+          continue;
+        for (MachineInstr &MI :
+             reverse(make_range(MachineBasicBlock::iterator(S), OldNext)))
+          if (!MI.isDebugInstr() && MI.readsRegister(MO.getReg(), &TRI)) {
+            MO.setIsKill(false);
+            MI.addRegisterKilled(MO.getReg(), &TRI);
+            break;
+          }
+      }
       ++NumHoisted;
       Changed = true;
     }
