@@ -295,17 +295,19 @@ bool IA64PostIncPointers::runOnLoop(MachineBasicBlock &MBB,
     }
     // The add that steps the pointer goes if the first access at no offset
     // can step it instead, which it can if nothing in the loop reads the
-    // stepped pointer before that access. With no access at no offset, the
-    // add goes only if the pointer goes too, nothing else using either.
+    // stepped pointer before that access, nor the access itself: a store of
+    // the stepped pointer through the old one, *p = p + 16, would store its
+    // own result. With no access at no offset, the add goes only if the
+    // pointer goes too, nothing else using either.
     MachineInstr *First = nullptr;
     if (StepIsAdd && !Direct.empty())
       for (MachineInstr &MI : MBB) {
+        if (!MI.isPHI() && MI.readsRegister(Next, /*TRI=*/nullptr))
+          break;
         if (is_contained(Direct, &MI)) {
           First = &MI;
           break;
         }
-        if (!MI.isPHI() && MI.readsRegister(Next, /*TRI=*/nullptr))
-          break;
       }
     bool StepGoes = First || (StepIsAdd && Direct.empty() && !Others &&
                               MRI->hasOneNonDBGUse(Next));

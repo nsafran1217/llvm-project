@@ -309,3 +309,47 @@ body: |
   bb.2:
     BR_RET $b0, 0, 1, 0, $p0
 ...
+
+# *p = p + 16, p += 16. The store is the first access at no offset, but it
+# stores the stepped pointer: made to step the pointer, it would store its own
+# result. The add stays.
+---
+name: store_stepped
+tracksRegLiveness: true
+body: |
+  ; CHECK-LABEL: name: store_stepped
+  ; CHECK: bb.0:
+  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
+  ; CHECK-NEXT:   liveins: $r32, $r33
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   [[COPY:%[0-9]+]]:gr = COPY $r32
+  ; CHECK-NEXT:   [[COPY1:%[0-9]+]]:gr = COPY $r33
+  ; CHECK-NEXT:   SET_LC [[COPY1]], implicit-def dead $ar65
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.1:
+  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT:   [[PHI:%[0-9]+]]:gr = PHI [[COPY]], %bb.0, %3, %bb.1
+  ; CHECK-NEXT:   [[ADDS:%[0-9]+]]:gr = ADDS 16, [[PHI]], $p0
+  ; CHECK-NEXT:   ST8 [[PHI]], [[ADDS]], 0, $p0 :: (store (s64))
+  ; CHECK-NEXT:   BRLOOP %bb.1, 0, implicit-def dead $ar65, implicit $ar65
+  ; CHECK-NEXT:   BRUNCOND %bb.2
+  ; CHECK-NEXT: {{  $}}
+  ; CHECK-NEXT: bb.2:
+  ; CHECK-NEXT:   BR_RET $b0, 0, 1, 0, $p0
+  bb.0:
+    liveins: $r32, $r33
+    %0:gr = COPY $r32
+    %2:gr = COPY $r33
+    SET_LC %2, implicit-def dead $ar65
+
+  bb.1:
+    %10:gr = PHI %0, %bb.0, %11, %bb.1
+    %11:gr = ADDS 16, %10, $p0
+    ST8 %10, %11, 0, $p0 :: (store (s64))
+    BRLOOP %bb.1, 0, implicit-def dead $ar65, implicit $ar65
+    BRUNCOND %bb.2
+
+  bb.2:
+    BR_RET $b0, 0, 1, 0, $p0
+...
