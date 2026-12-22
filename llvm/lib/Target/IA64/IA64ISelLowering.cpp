@@ -569,8 +569,9 @@ static SDValue combineLoopBranch(SDNode *N, SelectionDAG &DAG) {
     if (Cond.getOpcode() == ISD::SETCC) {
       auto *RHS = dyn_cast<ConstantSDNode>(Cond.getOperand(1));
       ISD::CondCode CC = cast<CondCodeSDNode>(Cond.getOperand(2))->get();
-      if (!RHS || RHS->getZExtValue() > 1 ||
-          (CC != ISD::SETEQ && CC != ISD::SETNE))
+      // The constant may be any width, such as -1 in a test of an i128.
+      if (!RHS || (CC != ISD::SETEQ && CC != ISD::SETNE) ||
+          RHS->getAPIntValue().ugt(1))
         break;
       // The value is 0 or 1, so comparing it with one value is comparing it
       // with the other, inverted.
