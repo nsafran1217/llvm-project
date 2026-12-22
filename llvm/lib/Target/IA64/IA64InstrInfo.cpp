@@ -1029,23 +1029,25 @@ bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   case IA64::SELECT_FR_ORf: {
     Register Dst = MI.getOperand(0).getReg();
     Register True = MI.getOperand(2).getReg();
-    // The value kept when the predicate is false may be undef.
+    // The value kept when the predicate is false may be undef, and so may
+    // the one moved when it is true.
     auto Kept =
         RegState::Implicit | getUndefRegState(MI.getOperand(1).isUndef());
+    auto Moved = getUndefRegState(MI.getOperand(2).isUndef());
     emitCompare(MBB, MI, DL, IA64CC::CondCode(MI.getOperand(3).getImm()),
                 MI.getOperand(4), MI.getOperand(5));
     if (std::optional<bool> And = isAndChain(MI.getOpcode()))
       emitChainCompares(MBB, MI, DL, 6, *And);
     if (IA64::FRRegClass.contains(Dst))
       BuildMI(MBB, MI, DL, get(IA64::FMERGE_S), Dst)
-          .addReg(True)
-          .addReg(True)
+          .addReg(True, Moved)
+          .addReg(True, Moved)
           .addReg(IA64::P6)
           .addReg(Dst, Kept);
     else
       BuildMI(MBB, MI, DL, get(IA64::ADDS), Dst)
           .addImm(0)
-          .addReg(True)
+          .addReg(True, Moved)
           .addReg(IA64::P6)
           .addReg(Dst, Kept);
     break;
