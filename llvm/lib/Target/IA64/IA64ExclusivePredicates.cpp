@@ -12,7 +12,9 @@
 #include "MCTargetDesc/IA64MCTargetDesc.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/ScheduleDAGInstrs.h"
 #include "llvm/CodeGen/ScheduleDAGMutation.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
@@ -293,4 +295,74 @@ void ExclusivePredicatesMutation::apply(ScheduleDAGInstrs *DAG) {
 std::unique_ptr<ScheduleDAGMutation>
 llvm::createIA64ExclusivePredicatesMutation() {
   return std::make_unique<ExclusivePredicatesMutation>();
+}
+
+namespace {
+
+// After if-conversion, an instruction under a predicate that writes a
+// register also reads it implicitly, for the value the register keeps where
+// the predicate is false. The mutation lets such an instruction go above the
+// one under the excluding predicate that wrote that value, which leaves the
+// implicit use reading what the register held before, and where nothing
+// wrote it before, no value at all: say so. Or the instruction goes below
+// one under the excluding predicate whose write of the register nothing read
+// before, and is marked dead: the implicit use now reads it.
+class IA64PostRAScheduler : public ScheduleDAGMI {
+public:
+  IA64PostRAScheduler(MachineSchedContext *C)
+      : ScheduleDAGMI(C, std::make_unique<PostGenericScheduler>(C),
+                      /*RemoveKillFlags=*/true) {}
+
+  void finishBlock() override {
+    markKeptValues(*BB);
+    ScheduleDAGMI::finishBlock();
+  }
+
+private:
+  void markKeptValues(MachineBasicBlock &MBB) {
+    // Kill flags are gone until fixupKills, so a register written in the
+    // block stays defined to its end, which only leaves more uses alone.
+    LiveRegUnits Defined(*TRI);
+    Defined.addLiveIns(MBB);
+    // The last write in the block of each register written.
+    SmallDenseMap<Register, MachineOperand *, 16> LastDef;
+    const MachineRegisterInfo &MRI = MF.getRegInfo();
+    for (MachineInstr &MI : MBB) {
+      if (MI.isDebugOrPseudoInstr())
+        continue;
+      if (IA64ExclusivePredicates::qualifyingPredicate(MI) != IA64::P0)
+        for (MachineOperand &MO : MI.implicit_operands()) {
+          if (!MO.isReg() || !MO.isUse() || MO.isUndef() || !MO.getReg() ||
+              MRI.isReserved(MO.getReg()) ||
+              !MI.modifiesRegister(MO.getReg(), TRI))
+            continue;
+          if (Defined.available(MO.getReg())) {
+            MO.setIsUndef();
+            MO.setIsKill(false);
+          } else if (MachineOperand *Def = LastDef.lookup(MO.getReg());
+                     Def && Def->isDead()) {
+            Def->setIsDead(false);
+          }
+        }
+      for (MachineOperand &MO : MI.operands()) {
+        if (MO.isRegMask()) {
+          Defined.removeRegsNotPreserved(MO.getRegMask());
+          LastDef.remove_if([&](auto &E) {
+            return MO.clobbersPhysReg(E.first);
+          });
+        } else if (MO.isReg() && MO.isDef() && MO.getReg()) {
+          Defined.addReg(MO.getReg());
+          LastDef[MO.getReg()] = &MO;
+        }
+      }
+    }
+  }
+};
+
+} // end anonymous namespace
+
+ScheduleDAGMI *llvm::createIA64PostRAScheduler(MachineSchedContext *C) {
+  ScheduleDAGMI *DAG = new IA64PostRAScheduler(C);
+  DAG->addMutation(createIA64ExclusivePredicatesMutation());
+  return DAG;
 }

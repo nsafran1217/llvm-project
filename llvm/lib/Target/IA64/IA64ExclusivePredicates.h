@@ -24,8 +24,10 @@
 namespace llvm {
 
 class MachineInstr;
+class ScheduleDAGMI;
 class ScheduleDAGMutation;
 class TargetRegisterInfo;
+struct MachineSchedContext;
 
 /// Tracks, along a block, which predicates exclude each other.
 class IA64ExclusivePredicates {
@@ -65,6 +67,9 @@ public:
 /// A post-RA scheduling mutation that drops the dependencies between
 /// instructions under predicates that exclude each other.
 std::unique_ptr<ScheduleDAGMutation> createIA64ExclusivePredicatesMutation();
+
+/// The post-RA scheduler, with that mutation.
+ScheduleDAGMI *createIA64PostRAScheduler(MachineSchedContext *C);
 
 } // end namespace llvm
 

@@ -91,3 +91,46 @@ body: |
     ST4 $r15, $r26, 0, $p7 :: (store (s32))
     BR_RET $b0, 0, 1, 0, $p0
 ...
+---
+# After if-conversion, an instruction under a predicate reads the register it
+# writes, for the value that the register keeps where the predicate is
+# false. The (p7) side's write of r15 goes above the (p6) load of r15 it
+# read, and then reads what r15 held before, which was nothing.
+# CHECK-LABEL: name: kept_undefined
+# CHECK:       $r15 = ADDS 128, $r0, killed $p7, implicit undef $r15
+# CHECK-NEXT:  $r15 = LD8 killed $r14, 0, $p6
+name: kept_undefined
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r14, $r32
+    $p6, $p7 = TBIT_Z $r32, 0, $p0
+    $r14 = ANDi 1, $r14, $p6
+    $r15 = LD8 $r14, 0, $p6 :: (load (s64))
+    $r14 = ADDL 1, $r0, $p6
+    $r14 = ADDS 0, $r0, $p7, implicit $r14
+    $r15 = ADDS 128, $r15, $p6, implicit $r15
+    $r15 = ADDS 128, $r0, $p7, implicit $r15
+    ST8 $r0, killed $r15, 0, $p0 :: (store (s64))
+    ST8 $r0, killed $r14, 0, $p0 :: (store (s64))
+    BR_RET $b0, 0, 1, 0, $p0
+...
+---
+# The other way round, the (p7) side's write of r18 goes below the (p6)
+# load's post-increment of r18, which was dead, and is now the value the
+# write keeps.
+# CHECK-LABEL: name: kept_dead
+# CHECK:       $r19, $r18 = LD2_i killed $r18, 2, 0, $p6
+# CHECK-NEXT:  $r18 = ADDS 0, $r0, killed $p7, implicit killed $r18
+name: kept_dead
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r18, $r32
+    $p6, $p7 = TBIT_Z $r32, 0, $p0
+    $r18 = ADDS 0, $r0, $p7, implicit $r18
+    $r19, dead $r18 = LD2_i $r18, 2, 0, $p6 :: (load (s16))
+    $r18 = EXTR_U $r19, 0, 10, $p6
+    ST8 $r0, killed $r18, 0, $p0 :: (store (s64))
+    BR_RET $b0, 0, 1, 0, $p0
+...

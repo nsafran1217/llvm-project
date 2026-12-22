@@ -176,9 +176,7 @@ IA64TargetMachine::getSubtargetImpl(const Function &F) const {
 
 ScheduleDAGInstrs *
 IA64TargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
-  ScheduleDAGMI *DAG = createSchedPostRA(C);
-  DAG->addMutation(createIA64ExclusivePredicatesMutation());
-  return DAG;
+  return createIA64PostRAScheduler(C);
 }
 
 namespace {
