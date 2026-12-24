@@ -632,3 +632,93 @@ latch:
   %b.lcssa = phi ptr [ %b, %second ], [ %p, %between ]
   br label %outer
 }
+
+; The first block loads the next pointer and then through it, as a search up
+; a tree for a parent that has what is looked for does. A pass starts with
+; that pointer, which may be NaT, so the load through it is an ld.s even in
+; the first iteration, and is tested.
+define ptr @parent(ptr %node) {
+; CHECK-LABEL: @parent(
+; CHECK-NEXT:  entry:
+; CHECK-NEXT:    br label [[LOOP_AHEAD:%.*]]
+; CHECK:       loop.ahead:
+; CHECK-NEXT:    [[UP_ADDR1:%.*]] = getelementptr inbounds i8, ptr [[NODE:%.*]], i64 40
+; CHECK-NEXT:    [[UP_S:%.*]] = call i64 @llvm.ia64.ld8.s(ptr [[UP_ADDR1]])
+; CHECK-NEXT:    [[UP2:%.*]] = inttoptr i64 [[UP_S]] to ptr
+; CHECK-NEXT:    br label [[LOOP_SPEC:%.*]]
+; CHECK:       loop.spec:
+; CHECK-NEXT:    [[N_SPEC:%.*]] = phi ptr [ [[NODE]], [[LOOP_AHEAD]] ], [ [[UP9:%.*]], [[LOOP_SPEC]] ]
+; CHECK-NEXT:    [[N_AHEAD:%.*]] = phi i64 [ [[UP_S]], [[LOOP_AHEAD]] ], [ [[UP_S14:%.*]], [[LOOP_SPEC]] ]
+; CHECK-NEXT:    [[N3:%.*]] = inttoptr i64 [[N_AHEAD]] to ptr
+; CHECK-NEXT:    [[UP_ADDR4:%.*]] = getelementptr inbounds i8, ptr [[N_SPEC]], i64 40
+; CHECK-NEXT:    [[SIZE_ADDR5:%.*]] = getelementptr inbounds i8, ptr [[N3]], i64 80
+; CHECK-NEXT:    [[SIZE_S:%.*]] = call i64 @llvm.ia64.ld4.s(ptr [[SIZE_ADDR5]])
+; CHECK-NEXT:    [[SIZE6:%.*]] = trunc i64 [[SIZE_S]] to i32
+; CHECK-NEXT:    [[UP_ADDR7:%.*]] = getelementptr inbounds i8, ptr [[N3]], i64 40
+; CHECK-NEXT:    [[UP_S8:%.*]] = call i64 @llvm.ia64.ld8.s(ptr [[UP_ADDR7]])
+; CHECK-NEXT:    [[UP9]] = inttoptr i64 [[UP_S8]] to ptr
+; CHECK-NEXT:    [[SIZE_ADDR10:%.*]] = getelementptr inbounds i8, ptr [[UP9]], i64 80
+; CHECK-NEXT:    [[SIZE_S11:%.*]] = call i64 @llvm.ia64.ld4.s(ptr [[SIZE_ADDR10]])
+; CHECK-NEXT:    [[SIZE12:%.*]] = trunc i64 [[SIZE_S11]] to i32
+; CHECK-NEXT:    [[UP_ADDR13:%.*]] = getelementptr inbounds i8, ptr [[UP9]], i64 40
+; CHECK-NEXT:    [[UP_S14]] = call i64 @llvm.ia64.ld8.s(ptr [[UP_ADDR13]])
+; CHECK-NEXT:    [[UP15:%.*]] = inttoptr i64 [[UP_S14]] to ptr
+; CHECK-NEXT:    [[NONE16:%.*]] = icmp eq i32 [[SIZE6]], 0
+; CHECK-NEXT:    [[NONE17:%.*]] = icmp eq i32 [[SIZE12]], 0
+; CHECK-NEXT:    [[TMP0:%.*]] = call i64 @llvm.ia64.tnat(i64 [[SIZE_S]])
+; CHECK-NEXT:    [[TMP1:%.*]] = icmp eq i64 [[TMP0]], 0
+; CHECK-NEXT:    [[TMP2:%.*]] = call i64 @llvm.ia64.tnat(i64 [[SIZE_S11]])
+; CHECK-NEXT:    [[TMP3:%.*]] = icmp eq i64 [[TMP2]], 0
+; CHECK-NEXT:    [[TMP4:%.*]] = call i64 @llvm.ia64.tnat(i64 [[UP_S8]])
+; CHECK-NEXT:    [[TMP5:%.*]] = icmp eq i64 [[TMP4]], 0
+; CHECK-NEXT:    [[TMP6:%.*]] = and i1 [[NONE16]], [[NONE17]]
+; CHECK-NEXT:    [[TMP7:%.*]] = and i1 [[TMP6]], [[TMP1]]
+; CHECK-NEXT:    [[TMP8:%.*]] = and i1 [[TMP7]], [[TMP3]]
+; CHECK-NEXT:    [[TMP9:%.*]] = and i1 [[TMP8]], [[TMP5]]
+; CHECK-NEXT:    br i1 [[TMP9]], label [[LOOP_SPEC]], label [[LOOP_DISPATCH:%.*]], !prof [[PROF0]], !unpredictable [[META1]]
+; CHECK:       loop.dispatch:
+; CHECK-NEXT:    [[TMP10:%.*]] = or i64 [[SIZE_S]], [[N_AHEAD]]
+; CHECK-NEXT:    [[TMP11:%.*]] = call i64 @llvm.ia64.tnat(i64 [[TMP10]])
+; CHECK-NEXT:    [[TMP12:%.*]] = icmp ne i64 [[TMP11]], 0
+; CHECK-NEXT:    br i1 [[TMP12]], label [[LOOP_NAT:%.*]], label [[LOOP_SPEC18:%.*]], !prof [[PROF2]]
+; CHECK:       loop.nat:
+; CHECK-NEXT:    br label [[LOOP:%.*]]
+; CHECK:       loop.spec18:
+; CHECK-NEXT:    [[NONE19:%.*]] = icmp eq i32 [[SIZE6]], 0
+; CHECK-NEXT:    br i1 [[NONE19]], label [[LOOP_SPEC20:%.*]], label [[EXIT:%.*]]
+; CHECK:       loop.spec20:
+; CHECK-NEXT:    [[TMP13:%.*]] = or i64 [[SIZE_S11]], [[UP_S8]]
+; CHECK-NEXT:    [[TMP14:%.*]] = call i64 @llvm.ia64.tnat(i64 [[TMP13]])
+; CHECK-NEXT:    [[TMP15:%.*]] = icmp ne i64 [[TMP14]], 0
+; CHECK-NEXT:    br i1 [[TMP15]], label [[LOOP_NAT]], label [[LOOP_SPEC21:%.*]], !prof [[PROF2]]
+; CHECK:       loop.spec21:
+; CHECK-NEXT:    [[NONE22:%.*]] = icmp eq i32 [[SIZE12]], 0
+; CHECK-NEXT:    br i1 [[NONE22]], label [[LOOP_NAT]], label [[EXIT]]
+; CHECK:       loop:
+; CHECK-NEXT:    [[N:%.*]] = phi ptr [ [[N_SPEC]], [[LOOP_NAT]] ], [ [[UP:%.*]], [[LOOP]] ]
+; CHECK-NEXT:    [[UP_ADDR:%.*]] = getelementptr inbounds i8, ptr [[N]], i64 40
+; CHECK-NEXT:    [[UP]] = load ptr, ptr [[UP_ADDR]], align 8
+; CHECK-NEXT:    [[SIZE_ADDR:%.*]] = getelementptr inbounds i8, ptr [[UP]], i64 80
+; CHECK-NEXT:    [[SIZE:%.*]] = load i32, ptr [[SIZE_ADDR]], align 8
+; CHECK-NEXT:    [[NONE:%.*]] = icmp eq i32 [[SIZE]], 0
+; CHECK-NEXT:    br i1 [[NONE]], label [[LOOP]], label [[EXIT]]
+; CHECK:       exit:
+; CHECK-NEXT:    [[FOUND:%.*]] = phi ptr [ [[UP]], [[LOOP]] ], [ [[N3]], [[LOOP_SPEC18]] ], [ [[UP9]], [[LOOP_SPEC21]] ]
+; CHECK-NEXT:    ret ptr [[FOUND]]
+;
+entry:
+  br label %loop
+
+loop:
+  %n = phi ptr [ %node, %entry ], [ %up, %loop ]
+  %up.addr = getelementptr inbounds i8, ptr %n, i64 40
+  %up = load ptr, ptr %up.addr, align 8
+  %size.addr = getelementptr inbounds i8, ptr %up, i64 80
+  %size = load i32, ptr %size.addr, align 8
+  %none = icmp eq i32 %size, 0
+  br i1 %none, label %loop, label %exit
+
+exit:
+  %found = phi ptr [ %up, %loop ]
+  ret ptr %found
+}

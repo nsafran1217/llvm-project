@@ -24,9 +24,9 @@
 // out of the loop, and which does nothing but loads, address arithmetic and
 // integer operations. Ahead of it, it puts a loop that does several of its
 // iterations a pass, every load but those of the first block of the first
-// iteration an ld.s at the top, and each branch preceded by a test that what
-// it and the exit read is not NaT. If one is, the original loop takes over
-// from the pointer that pass started with.
+// iteration that need no other's result an ld.s at the top, and each branch
+// preceded by a test that what it and the exit read is not NaT. If one is,
+// the original loop takes over from the pointer that pass started with.
 //
 // A pass also loads, with ld.s, the pointers of the next pass's iterations
 // after the first, so that a pass starts with all of its pointers and the
@@ -433,7 +433,15 @@ static void speculate(const Chase &C, unsigned Copies, const DataLayout &DL) {
           continue;
         auto *LI = dyn_cast<LoadInst>(&I);
         unsigned Used = LI ? getUsedSize(*LI, DL) : 0;
-        if (LI && !Copy && !Index &&
+        // The first block of the first iteration runs whenever the pass does,
+        // but the next pointer it loads is one the pass started with, which
+        // may be NaT, and a plain load through that would fault.
+        bool Speculative = LI && (Copy || Index);
+        if (LI && !Speculative) {
+          auto It = Leaves.find(Map(Copy, LI->getPointerOperand()));
+          Speculative = It != Leaves.end() && !It->second.empty();
+        }
+        if (LI && !Speculative &&
             Used < DL.getTypeStoreSize(LI->getType())) {
           Type *Ty = LI->getType();
           LoadInst *Load = B.CreateAlignedLoad(
@@ -443,7 +451,7 @@ static void speculate(const Chase &C, unsigned Copies, const DataLayout &DL) {
           Maps[Copy][LI] = B.CreateZExt(Load, Ty, LI->getName());
           continue;
         }
-        if (LI && (Copy || Index)) {
+        if (Speculative) {
           Type *Ty = LI->getType();
           Value *Load = B.CreateIntrinsic(getSpeculativeLoad(Used), {},
                                           {Map(Copy, LI->getPointerOperand())},
