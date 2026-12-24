@@ -1,0 +1,98 @@
+# RUN: llc -mtriple=ia64-unknown-linux-gnu -run-pass=prolog-epilog \
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
+
+# ar.unat has no bits for the NaTs that a frame of over 512 bytes spills, so
+# a control-speculative load there gives 0 instead, and a test of whether a
+# value is NaT says that it is. A BRCC_AND whose compares stand in for tests
+# that a value is not NaT, which 0 would pass, is never taken.
+#
+# Condition 0 is equality, 1 inequality, 24 "not NaT" and 25 "NaT".
+
+---
+# The second operand says that the compares stand in for NaT tests.
+name:            dropped_test
+tracksRegLiveness: true
+frameInfo:
+  maxAlignment:  8
+stack:
+  - { id: 0, size: 8, alignment: 8 }
+  - { id: 1, size: 600, alignment: 8 }
+body:             |
+  ; CHECK-LABEL: name: dropped_test
+  ; CHECK-NOT:   LD8_S
+  ; CHECK:       $r14 = ADDL 0, $r0, $p0
+  ; CHECK:       BRCC_AND %bb.1, 1, 1, $r0, 0, 1, $r14, $r33
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33
+
+    SPILL_GR $r33, %stack.0
+    $r14 = LD8_S $r32, 0, $p0
+    BRCC_AND %bb.1, 1, 1, $r14, 5, 1, $r14, $r33, implicit-def dead $p6, implicit-def dead $p7
+    BRUNCOND %bb.2
+
+  bb.1:
+    BR_RET $b0, 0, 1, 0, $p0
+
+  bb.2:
+    BR_RET $b0, 0, 1, 0, $p0
+...
+---
+# These compares stand in for nothing, and stay.
+name:            no_test
+tracksRegLiveness: true
+frameInfo:
+  maxAlignment:  8
+stack:
+  - { id: 0, size: 8, alignment: 8 }
+  - { id: 1, size: 600, alignment: 8 }
+body:             |
+  ; CHECK-LABEL: name: no_test
+  ; CHECK:       BRCC_AND %bb.1, 0, 1, $r32, 5, 1, $r32, $r33
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33
+
+    SPILL_GR $r33, %stack.0
+    $r14 = LD8_S $r32, 0, $p0
+    BRCC_AND %bb.1, 0, 1, $r32, 5, 1, $r32, $r33, implicit-def dead $p6, implicit-def dead $p7
+    BRUNCOND %bb.2
+
+  bb.1:
+    BR_RET $b0, 0, 1, 0, $p0
+
+  bb.2:
+    BR_RET $b0, 0, 1, 0, $p0
+...
+---
+# A test that is left, in a BRCC_AND and in a select.
+name:            kept_test
+tracksRegLiveness: true
+frameInfo:
+  maxAlignment:  8
+stack:
+  - { id: 0, size: 8, alignment: 8 }
+  - { id: 1, size: 600, alignment: 8 }
+body:             |
+  ; CHECK-LABEL: name: kept_test
+  ; CHECK:       $r8 = SELECTi $r8, $r33, 0, $r0, 0
+  ; CHECK:       BRCC_AND %bb.1, 0, 1, $r32, 5, 1, $r0, 0
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33
+
+    SPILL_GR $r33, %stack.0
+    $r14 = LD8_S $r32, 0, $p0
+    $r8 = ADDL 1, $r0, $p0
+    $r8 = SELECTi $r8, $r33, 25, $r14, 0, implicit-def dead $p6, implicit-def dead $p7
+    BRCC_AND %bb.1, 0, 1, $r32, 5, 24, $r14, 0, implicit-def dead $p6, implicit-def dead $p7
+    BRUNCOND %bb.2
+
+  bb.1:
+    liveins: $r8
+    BR_RET $b0, 0, 1, 0, $p0, implicit $r8
+
+  bb.2:
+    liveins: $r8
+    BR_RET $b0, 0, 1, 0, $p0, implicit $r8
+...

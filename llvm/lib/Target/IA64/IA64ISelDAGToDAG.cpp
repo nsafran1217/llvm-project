@@ -486,8 +486,8 @@ static void addNaTSources(SDValue V, SmallPtrSetImpl<SDNode *> &Sources,
 // compares that clear its predicate, then a branch on it. Normal and
 // and-type compares clear their predicates when an operand is NaT, so a
 // test that a value is not NaT can go where a compare reads the value or
-// something it makes NaT. The branch is never inverted, which would take it
-// on a NaT.
+// something it makes NaT. The branch records that one did, for a frame that
+// cannot keep a NaT. It is never inverted, which would take it on a NaT.
 bool IA64DAGToDAGISel::selectBranchChain(SDNode *Node) {
   SDValue Cond = Node->getOperand(2);
   if (cast<CondCodeSDNode>(Node->getOperand(1))->get() != ISD::SETNE ||
@@ -535,12 +535,15 @@ bool IA64DAGToDAGISel::selectBranchChain(SDNode *Node) {
     return false;
 
   SDLoc DL(Node);
-  SmallVector<SDValue, 32> Ops = {Node->getOperand(4)};
+  bool DroppedNaTTest = Kept.size() != Compares.size();
+  SmallVector<SDValue, 32> Ops = {
+      Node->getOperand(4),
+      CurDAG->getTargetConstant(DroppedNaTTest, DL, MVT::i64)};
   bool HasPlain = false;
   for (SDNode *Compare : Kept)
     if (!appendChainCompare(Compare->getOperand(0), Compare->getOperand(1),
                             cast<CondCodeSDNode>(Compare->getOperand(2))->get(),
-                            DL, Ops, 1, HasPlain, /*AndType=*/true))
+                            DL, Ops, 2, HasPlain, /*AndType=*/true))
       return false;
   Ops.push_back(Node->getOperand(0));
   CurDAG->SelectNodeTo(Node, IA64::BRCC_AND, MVT::Other, Ops);

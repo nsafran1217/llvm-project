@@ -1937,7 +1937,7 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return 48;
   // Up to one compare more than it has conditions, and the branch.
   case IA64::BRCC_AND:
-    return 16 * ((MI.getNumExplicitOperands() - 1) / 3 + 2);
+    return 16 * ((MI.getNumExplicitOperands() - 2) / 3 + 2);
   default:
     return 16;
   }

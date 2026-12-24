@@ -569,7 +569,7 @@ static void expandAndBranch(MachineBasicBlock &MBB, MachineInstr &MI,
   unsigned Pair =
       RenameBranchPredicates ? choosePair(MI, Pairs, TRI, NumPairs) : 0;
   Register P = PredicatePairs[Pair][0], NotP = PredicatePairs[Pair][1];
-  unsigned First = 1, E = MI.getNumExplicitOperands();
+  unsigned First = 2, E = MI.getNumExplicitOperands();
   auto CC = [&](unsigned I) {
     return IA64CC::CondCode(MI.getOperand(I).getImm());
   };

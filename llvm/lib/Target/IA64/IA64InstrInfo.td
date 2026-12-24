@@ -229,14 +229,16 @@ def BRCCf : IA64Pseudo<(outs),
                        "#BRCCf", []>;
 
 // A branch taken if all of two or more integer compares hold, whose
-// operands follow $target as in SETCC_AND. The compares are and-type ones
+// operands follow $nat as in SETCC_AND. The compares are and-type ones
 // but for those with no such form: the first goes first, and the others are
 // ordinary compares predicated on the result so far. A compare of
 // a NaT fails, which is the point: the compares stand in for NaT tests of
-// what they read. Its condition has no inverse, so branch analysis leaves it
-// alone.
+// what they read. $nat is 1 if they do, so that a function that cannot keep
+// NaTs knows of the tests that are gone. Its condition has no inverse, so
+// branch analysis leaves it alone.
 let SchedRW = [WriteBr] in
-def BRCC_AND : IA64Pseudo<(outs), (ins brtarget:$target, variable_ops),
+def BRCC_AND : IA64Pseudo<(outs), (ins brtarget:$target, i64imm:$nat,
+                                       variable_ops),
                           "#BRCC_AND", []>;
 }
 }

@@ -379,7 +379,8 @@ void IA64FrameLowering::adjustStackPointer(MachineBasicBlock &MBB,
 // callee-saved GRs' slots and the variadic argument area above the frame.
 // A larger frame cannot keep a NaT across a spill; there the loads give 0
 // instead, and every NaT test says the value is NaT, which takes the path
-// that does not speculate.
+// that does not speculate. That includes the tests that instruction selection
+// left to the compares of a BRCC_AND, which 0 would pass.
 void IA64FrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *RS) const {
   SmallVector<MachineInstr *, 8> Loads;
@@ -410,15 +411,39 @@ void IA64FrameLowering::processFunctionBeforeFrameFinalized(
   }
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB) {
-      unsigned Opcode = MI.getOpcode();
-      if (Opcode != IA64::BRCCi && Opcode != IA64::SETCCi)
+      // Make the compare whose condition, LHS and RHS start at operand I one
+      // that always or never holds: r0 == 0 or r0 != 0.
+      auto SetResult = [&](unsigned I, bool Holds) {
+        MI.getOperand(I).setImm(Holds ? IA64CC::EQ : IA64CC::NE);
+        MI.getOperand(I + 1).ChangeToRegister(IA64::R0, /*isDef=*/false);
+        MI.getOperand(I + 2).ChangeToImmediate(0);
+      };
+      unsigned First, E;
+      switch (MI.getOpcode()) {
+      case IA64::BRCCi:
+      case IA64::SETCCi:
+        First = 1;
+        E = First + 3;
+        break;
+      case IA64::SELECTi:
+      case IA64::SELECT_FRi:
+        First = 3;
+        E = First + 3;
+        break;
+      case IA64::BRCC_AND:
+        First = 2;
+        E = MI.getNumExplicitOperands();
+        break;
+      default:
         continue;
-      // Both have the condition, then the LHS. r0 == 0 always holds.
-      auto CC = IA64CC::CondCode(MI.getOperand(1).getImm());
-      if (!IA64CC::isNaTTest(CC))
-        continue;
-      MI.getOperand(1).setImm(CC == IA64CC::NaT ? IA64CC::EQ : IA64CC::NE);
-      MI.getOperand(2).ChangeToRegister(IA64::R0, /*isDef=*/false);
+      }
+      for (unsigned I = First; I < E; I += 3) {
+        auto CC = IA64CC::CondCode(MI.getOperand(I).getImm());
+        if (IA64CC::isNaTTest(CC))
+          SetResult(I, CC == IA64CC::NaT);
+      }
+      if (MI.getOpcode() == IA64::BRCC_AND && MI.getOperand(1).getImm())
+        SetResult(First, false);
     }
 }
 
