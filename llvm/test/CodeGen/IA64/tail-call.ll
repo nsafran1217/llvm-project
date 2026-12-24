@@ -177,11 +177,13 @@ define i64 @variadic(i64 %a, ...) {
 }
 
 ; An argument that nothing was put in is no reason for there not to be a
-; register for it.
+; register for it, which is made zero, as it could hold a NaT.
 
 define i64 @undefined() {
 ; CHECK-LABEL: undefined:
 ; CHECK:         .body
+; CHECK-NEXT:    mov r32 = r0
+; CHECK-NEXT:    mov r33 = r0 ;;
 ; CHECK-NEXT:    .prologue
 ; CHECK-NEXT:    alloc r2 = ar.pfs, 0, 0, 2, 0
 ; CHECK-NEXT:    br.cond.sptk.many local ;;

@@ -120,6 +120,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64ShortenRecurrencesPass(PR);
   initializeIA64SpeculateLoadsPass(PR);
   initializeIA64SplitSingleAddsPass(PR);
+  initializeIA64ZeroUndefsPass(PR);
   initializeIA64PostIncPointersPass(PR);
   initializeIA64PrefetchStreamsPass(PR);
 }
@@ -282,6 +283,8 @@ void IA64PassConfig::addPreRegAlloc() {
     addPass(&MachinePipelinerID);
     addPass(createIA64SpeculateLoadsPass());
   }
+  // The passes above may add undefined values of their own.
+  addPass(createIA64ZeroUndefsPass());
 }
 
 void IA64PassConfig::addPreSched2() {

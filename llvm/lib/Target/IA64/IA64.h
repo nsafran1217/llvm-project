@@ -52,6 +52,7 @@ FunctionPass *createIA64LocalDynamicTLSPass();
 FunctionPass *createIA64PackGroupsPass();
 FunctionPass *createIA64SpeculateLoadsPass();
 FunctionPass *createIA64SplitSingleAddsPass();
+FunctionPass *createIA64ZeroUndefsPass();
 FunctionPass *createIA64PostIncPointersPass();
 FunctionPass *createIA64PrefetchStreamsPass();
 FunctionPass *createIA64RematInCallLoopsPass();
@@ -99,6 +100,7 @@ void initializeIA64SmallRangeMulPass(PassRegistry &);
 void initializeIA64ShortenRecurrencesPass(PassRegistry &);
 void initializeIA64SpeculateLoadsPass(PassRegistry &);
 void initializeIA64SplitSingleAddsPass(PassRegistry &);
+void initializeIA64ZeroUndefsPass(PassRegistry &);
 void initializeIA64PostIncPointersPass(PassRegistry &);
 void initializeIA64PrefetchStreamsPass(PassRegistry &);
 

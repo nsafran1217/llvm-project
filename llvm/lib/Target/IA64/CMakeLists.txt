@@ -68,6 +68,7 @@ add_llvm_target(IA64CodeGen
   IA64ZextLoopSteps.cpp
   IA64TargetTransformInfo.cpp
   IA64WidenByteOps.cpp
+  IA64ZeroUndefs.cpp
   IA64ZextElim.cpp
 
   LINK_COMPONENTS
