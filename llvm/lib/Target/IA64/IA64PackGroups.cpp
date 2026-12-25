@@ -58,6 +58,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include <deque>
 #include <map>
 #include <optional>
 
@@ -95,9 +96,28 @@ public:
   MachineFunctionProperties getRequiredProperties() const override {
     return MachineFunctionProperties().setNoVRegs();
   }
+
+private:
+  /// How many instructions a bundle can hold, by the three that it starts
+  /// with, as a bit for each count. See bundleSizes.
+  DenseMap<uint32_t, uint8_t> Sizes;
 };
 
-/// An instruction as the packing sees it.
+/// The registers of an instruction that matter to when it issues.
+struct ItemRegs {
+  /// The registers it reads, with their operands.
+  SmallVector<std::pair<Register, unsigned>, 4> Reads;
+  /// The registers it writes whose value may take more than a cycle to
+  /// reach what reads it, with their operands and the most cycles it takes.
+  struct SlowDef {
+    Register Reg;
+    unsigned Op;
+    unsigned Latency;
+  };
+  SmallVector<SlowDef, 2> SlowDefs;
+};
+
+/// An instruction as the packing sees it. The search copies these often.
 struct Item {
   MachineInstr *MI;
   /// The units of the slots that can hold it, as for IA64::getSlotUnits.
@@ -117,17 +137,26 @@ struct Item {
   bool Stop;
   /// The template of a directive before it, or -1.
   int Template = -1;
-  /// The registers it reads, with their operands.
-  SmallVector<std::pair<Register, unsigned>, 4> Reads;
-  /// The registers it writes whose value may take more than a cycle to
-  /// reach what reads it, with their operands and the most cycles it takes.
-  struct SlowDef {
-    Register Reg;
-    unsigned Op;
-    unsigned Latency;
-  };
-  SmallVector<SlowDef, 2> SlowDefs;
-  const TargetSchedModel *SM;
+  const ItemRegs *Regs = nullptr;
+  const TargetSchedModel *SM = nullptr;
+};
+
+/// What a packing costs. Of two that take as many cycles, the one whose
+/// conditional branches issue sooner costs less where a branch is taken.
+struct PackCost {
+  unsigned Cycles;
+  unsigned ExitCycles;
+  unsigned Bundles;
+  /// Whether the next bundle starts a cycle.
+  bool Full;
+
+  bool operator<(const PackCost &O) const {
+    return std::tie(Cycles, ExitCycles, Bundles, Full) <
+           std::tie(O.Cycles, O.ExitCycles, O.Bundles, O.Full);
+  }
+
+  /// A cost that no other is less than.
+  static PackCost worst() { return {~0u, 0, 0, false}; }
 };
 
 /// The dispersal of bundles into issue cycles, and its cost so far.
@@ -171,7 +200,7 @@ struct Dispersal {
   void wait(const Item &It) {
     unsigned Ready = Cycles;
     for (const Pending &P : Results)
-      for (auto [Reg, Op] : It.Reads) {
+      for (auto [Reg, Op] : It.Regs->Reads) {
         if (Reg != P.Reg)
           continue;
         unsigned Latency =
@@ -210,7 +239,7 @@ struct Dispersal {
     ++Ports[Port];
     Loads += It.IsLoad;
     Stores += It.IsStore;
-    for (const Item::SlowDef &D : It.SlowDefs)
+    for (const ItemRegs::SlowDef &D : It.Regs->SlowDefs)
       Results.push_back({D.Reg, Cycles, D.Latency, It.MI, D.Op});
     ExitCycles += It.IsExit ? Cycles : 0;
     EndCycle = It.Stop;
@@ -234,12 +263,7 @@ struct Dispersal {
   /// with the last.
   bool full() const { return EndCycle || BundlesNow == 2; }
 
-  /// Of two that take as many cycles, the one whose conditional branches
-  /// issue sooner costs less where a branch is taken.
-  bool operator<(const Dispersal &O) const {
-    return std::make_tuple(Cycles, ExitCycles, Bundles, full()) <
-           std::make_tuple(O.Cycles, O.ExitCycles, O.Bundles, O.full());
-  }
+  PackCost cost() const { return {Cycles, ExitCycles, Bundles, full()}; }
 
   bool operator==(const Dispersal &O) const {
     return Cycles == O.Cycles && ExitCycles == O.ExitCycles &&
@@ -252,13 +276,17 @@ struct Dispersal {
                     A.Latency == B.Latency && A.MI == B.MI && A.Op == B.Op;
            });
   }
+};
 
-  /// A cost that no other is less than.
-  static Dispersal worst() {
-    Dispersal D;
-    D.Cycles = ~0u;
-    return D;
-  }
+/// Stands in for a Dispersal where only how many instructions a bundle holds
+/// matters, which does not depend on when they issue.
+struct NoDispersal {
+  bool EndCycle = false;
+  unsigned Bundles = 0;
+  void newCycle(unsigned) {}
+  void startBundle() {}
+  void issue(const Item &, IA64II::Unit) {}
+  void nop(IA64II::Unit) {}
 };
 
 } // end anonymous namespace
@@ -335,7 +363,8 @@ static unsigned assemblerTemplate(ArrayRef<Item> Items) {
 /// or 0 if the first does not fit. A directive on the first instruction
 /// gives the template, and one on a later instruction ends the bundle.
 /// \p Assembler is the template that the assembler chooses.
-static unsigned packBundle(ArrayRef<Item> Items, Dispersal &D,
+template <typename DispersalT>
+static unsigned packBundle(ArrayRef<Item> Items, DispersalT &D,
                            unsigned Assembler) {
   bool Explicit = Items[0].Template != -1;
   unsigned Index = Explicit ? Items[0].Template : Assembler;
@@ -414,31 +443,231 @@ static unsigned packBundle(ArrayRef<Item> Items, Dispersal &D,
   return Taken;
 }
 
+/// Where planning can resume when only later instructions have changed.
+struct PlanStart {
+  /// How many of the first instructions stay the same.
+  size_t Same = 0;
+  /// The first bundle to plan, and the dispersal of those before it.
+  size_t Next = 0;
+  Dispersal D;
+};
+
+/// Whether what follows \p Items[I] issues in a later cycle: after a stop, and
+/// after a branch unless it may share the branch's bundle.
+static bool endsCycle(ArrayRef<Item> Items, size_t I) {
+  return Items[I].Stop || I + 1 == Items.size() ||
+         (Items[I].Units == 1u << IA64II::UnitB &&
+          !slotTakes(IA64II::UnitB, Items[I + 1].Units));
+}
+
+/// The least bundles that can hold the instructions from one on.
+struct LeastBundles {
+  /// Up to the end.
+  unsigned ToEnd = 0;
+  /// Up to the first after which a cycle ends.
+  unsigned ToCycleEnd = 0;
+};
+
+/// What bundleSizes has found, by the instructions a bundle starts with.
+using BundleSizes = DenseMap<uint32_t, uint8_t>;
+
+/// The counts of instructions, as bits, that a bundle starting at \p Items
+/// holds with each template that may be chosen for it.
+static unsigned bundleSizes(ArrayRef<Item> Items, BundleSizes &Known) {
+  Items = Items.take_front(3);
+  // All of an instruction that packBundle looks at to fill slots.
+  uint32_t Key = 0;
+  for (const Item &It : Items) {
+    assert(It.Units < 256 && "units do not fit the key");
+    Key = Key << 10 | It.Units << 2 | It.LastSlot << 1 | It.Stop;
+  }
+  auto [Entry, New] = Known.try_emplace(Key, 0);
+  if (!New)
+    return Entry->second;
+  SmallVector<Item, 3> Bundle(Items.begin(), Items.end());
+  for (Item &It : Bundle)
+    It.Template = -1;
+  unsigned Assembler = assemblerTemplate(Bundle);
+  unsigned Sizes = 0;
+  auto Pack = [&](int Template) {
+    Bundle[0].Template = Template;
+    NoDispersal None;
+    Sizes |= 1u << packBundle(ArrayRef(Bundle), None, Assembler);
+  };
+  Pack(-1);
+  for (unsigned T = 0; T != std::size(IA64II::BundleTemplates); ++T)
+    if (IA64II::BundleTemplates[T].Name &&
+        IA64II::BundleTemplates[T].MidStop == -1)
+      Pack(T);
+  // A template that does not take the first instruction holds none.
+  Sizes &= ~1u;
+  Entry->second = Sizes;
+  return Sizes;
+}
+
+/// Set \p Least to the least bundles that can hold \p Items from each index
+/// on, from \p From to the end.
+static void leastBundles(ArrayRef<Item> Items, size_t From,
+                         SmallVectorImpl<LeastBundles> &Least,
+                         BundleSizes &Known) {
+  Least.resize(Items.size() + 1);
+  Least[Items.size()] = LeastBundles();
+  size_t CycleEnd = Items.size();
+  for (size_t I = Items.size(); I-- != From;) {
+    if (endsCycle(Items, I))
+      CycleEnd = I + 1;
+    unsigned Sizes = bundleSizes(Items.drop_front(I), Known);
+    // What no template holds is left for the plan to find.
+    Least[I] = LeastBundles();
+    if (!Sizes)
+      continue;
+    LeastBundles Fewest = {~0u, ~0u};
+    for (size_t Size = 1; Size != 4; ++Size) {
+      if (!(Sizes & 1u << Size))
+        continue;
+      Fewest.ToEnd = std::min(Fewest.ToEnd, Least[I + Size].ToEnd);
+      Fewest.ToCycleEnd =
+          std::min(Fewest.ToCycleEnd,
+                   I + Size < CycleEnd ? Least[I + Size].ToCycleEnd : 0);
+    }
+    Least[I] = {Fewest.ToEnd + 1, Fewest.ToCycleEnd + 1};
+  }
+}
+
+/// The least that the bundles of \p Items from \p From on can cost after \p D,
+/// whatever their templates, where \p Least is what leastBundles found. A
+/// dispersal's cost only grows with each bundle, so a choice whose least cost
+/// is no less than that of another need not be costed further. What a stall or
+/// the order within a bundle adds may be missing, but nothing here may exceed
+/// what some choice of templates costs: that would change the packing.
+static PackCost leastCost(ArrayRef<Item> Items, size_t From, const Dispersal &D,
+                          ArrayRef<LeastBundles> Least) {
+  if (From >= Items.size())
+    return D.cost();
+  // The bundles that cycle Base holds already, and the least that hold what
+  // issues from it up to where a cycle must end.
+  unsigned Open = D.full() ? 0 : D.BundlesNow;
+  unsigned Bundles = Least[From].ToCycleEnd;
+  // The instructions since cycle Base, by what limits how many issue in a
+  // cycle.
+  unsigned Base = D.Cycles, M = 0, I = 0, F = 0, B = 0, Loads = 0, Stores = 0,
+           I0 = 0, M2 = 0;
+  if (D.full()) {
+    ++Base;
+  } else {
+    M = D.Ports[IA64II::UnitM];
+    I = D.Ports[IA64II::UnitI];
+    F = D.Ports[IA64II::UnitF];
+    B = D.Ports[IA64II::UnitB];
+    Loads = D.Loads;
+    Stores = D.Stores;
+    I0 = I != 0;
+    M2 = Stores != 0;
+  }
+  unsigned Now = Base, ExitCycles = D.ExitCycles;
+  SmallVector<Dispersal::Pending, 16> Results(D.Results.begin(),
+                                              D.Results.end());
+  for (size_t K = From; K != Items.size(); ++K) {
+    const Item &It = Items[K];
+    bool Ends = endsCycle(Items, K);
+    constexpr unsigned UnitI = 1u << IA64II::UnitI, UnitL = 1u << IA64II::UnitL;
+    M += It.Units == 1u << IA64II::UnitM;
+    I += It.Units == UnitI || It.Units == UnitL;
+    F += It.Units == 1u << IA64II::UnitF;
+    B += It.Units == 1u << IA64II::UnitB;
+    Loads += It.IsLoad;
+    Stores += It.IsStore;
+    I0 += It.I0Only && !(It.Units & ~(UnitI | UnitL));
+    M2 += It.M2Only;
+    unsigned Cycles =
+        std::max({1u, divideCeil(M, 4u), divideCeil(I, 2u), divideCeil(F, 2u),
+                  divideCeil(B, 3u), divideCeil(Loads, 2u),
+                  divideCeil(Stores, 2u), I0, M2});
+    if (Ends)
+      Cycles = std::max(Cycles, divideCeil(Open + Bundles, 2u));
+    Now = std::max(Now, Base + Cycles - 1);
+    for (const Dispersal::Pending &P : Results) {
+      if (P.Issued + P.Latency <= Now)
+        continue;
+      for (auto [Reg, Op] : It.Regs->Reads) {
+        if (Reg != P.Reg)
+          continue;
+        unsigned Latency = It.SM->computeOperandLatency(P.MI, P.Op, It.MI, Op);
+        if (Latency > 1)
+          Now = std::max(Now, P.Issued + std::min(Latency, P.Latency));
+      }
+    }
+    for (const ItemRegs::SlowDef &Def : It.Regs->SlowDefs)
+      Results.push_back({Def.Reg, Now, Def.Latency, It.MI, Def.Op});
+    ExitCycles += It.IsExit ? Now : 0;
+    if (Ends && K + 1 != Items.size()) {
+      Base = ++Now;
+      Open = 0;
+      Bundles = Least[K + 1].ToCycleEnd;
+      M = I = F = B = Loads = Stores = I0 = M2 = 0;
+    }
+  }
+  return {Now, ExitCycles, D.Bundles + Least[From].ToEnd, Items.back().Stop};
+}
+
 /// Choose the template of each bundle of \p Items, which start a bundle, by
 /// the cost of the bundles up to the end of the next two groups, and set a
 /// directive where the choice is not the assembler's. Each bundle is chosen
 /// together with the next, since a group of two bundles may issue in one
 /// cycle only if both change, as MII,MII to MMI,MMI. \p D is the dispersal
-/// of what comes before. Return the dispersal of the whole.
-static Dispersal plan(MutableArrayRef<Item> Items, Dispersal D) {
+/// of what comes before, and becomes that of the whole.
+///
+/// Return false, with \p D and the templates incomplete, once the whole
+/// cannot cost less than \p Limit. \p Start, if any, says where to resume from
+/// an earlier call whose items were the same up to Start->Same, and is updated
+/// for the next.
+static bool plan(MutableArrayRef<Item> Items, Dispersal &D, BundleSizes &Sizes,
+                 const PackCost *Limit = nullptr, PlanStart *Start = nullptr) {
+  size_t Next = 0;
+  if (Start && Start->Next) {
+    Next = Start->Next;
+    D = Start->D;
+  }
   // The assembler's template for each bundle, which depends only on its
   // first three instructions.
-  SmallVector<unsigned, 64> Assembler;
-  for (size_t I = 0; I != Items.size(); ++I) {
+  SmallVector<unsigned, 64> Assembler(Items.size());
+  for (size_t I = Next; I != Items.size(); ++I) {
     Items[I].Template = -1;
-    Assembler.push_back(assemblerTemplate(Items.drop_front(I)));
+    Assembler[I] = assemblerTemplate(Items.drop_front(I));
   }
+  // The least bundles that hold the instructions from each on, up to the end
+  // and up to the horizon.
+  SmallVector<LeastBundles, 64> LeastToEnd, LeastToHorizon;
+  if (Limit)
+    leastBundles(Items, Next, LeastToEnd, Sizes);
+  size_t LastHorizon = 0;
+  // The end of the instructions that the choices so far depend on.
+  size_t Reach = 0;
   // Pack the bundle that starts at \p I, of the instructions before \p End.
   auto Pack = [&](size_t I, size_t End, Dispersal &Out) {
     ArrayRef<Item> Bundle = Items.slice(I, End - I);
     return packBundle(Bundle, Out,
                       End - I >= 3 ? Assembler[I] : assemblerTemplate(Bundle));
   };
-  size_t Next = 0;
   while (Next != Items.size()) {
+    if (Start && Reach <= Start->Same && Next > Start->Next) {
+      Start->Next = Next;
+      Start->D = D;
+    }
+    if (Limit && !(leastCost(Items, Next, D, LeastToEnd) < *Limit))
+      return false;
     size_t Horizon = Next;
     for (unsigned Stops = 0; Horizon != Items.size() && Stops != 2;)
       Stops += Items[Horizon++].Stop;
+    Reach = std::max({Reach, Horizon, Next + 4});
+    if (Horizon != LastHorizon) {
+      leastBundles(Items.take_front(Horizon), Next, LeastToHorizon, Sizes);
+      LastHorizon = Horizon;
+    }
+    // The least that the instructions from \p I to the horizon can cost.
+    auto Least = [&](size_t I, const Dispersal &From) {
+      return leastCost(Items.take_front(Horizon), I, From, LeastToHorizon);
+    };
     // The bundles after those with a directive are the assembler's, so two
     // choices that leave the same dispersal at the same place go on to cost
     // the same. Tails holds what those bundles cost from where they start.
@@ -479,16 +708,22 @@ static Dispersal plan(MutableArrayRef<Item> Items, Dispersal D) {
     };
     // The cost of the instructions before the horizon if this bundle has the
     // given template. Every choice packs the same ones, so that one that
-    // fills its last bundle further does not look worse.
-    auto Try = [&](int Template, Dispersal &Out) {
-      Out = D;
+    // fills its last bundle further does not look worse. Return whether that
+    // is less than \p Than, which it then becomes.
+    auto Try = [&](int Template, PackCost &Than) {
+      Dispersal Out = D;
       Items[Next].Template = Template;
       unsigned Taken = Pack(Next, Horizon, Out);
-      return Taken != 0 && Rest(Next + Taken, Out);
+      if (Taken == 0 || !(Least(Next + Taken, Out) < Than) ||
+          !Rest(Next + Taken, Out) || !(Out.cost() < Than))
+        return false;
+      Than = Out.cost();
+      return true;
     };
     // The templates to try for a bundle starting at \p At: the assembler's,
     // as -1, and the others that it does not choose.
     auto Choices = [&](size_t At) {
+      Reach = std::max(Reach, At + 3);
       SmallVector<int, 16> Result = {-1};
       for (unsigned I = 0; I != std::size(IA64II::BundleTemplates); ++I) {
         const IA64II::BundleTemplate &T = IA64II::BundleTemplates[I];
@@ -502,24 +737,26 @@ static Dispersal plan(MutableArrayRef<Item> Items, Dispersal D) {
     // bundle costs, by where that starts.
     struct Then {
       size_t At;
-      Dispersal In, Least;
+      Dispersal In;
+      PackCost Least;
     };
     SmallVector<Then, 4> Thens;
     int Best = -2;
-    Dispersal BestCost = Dispersal::worst();
+    PackCost BestCost = PackCost::worst();
+    // Once nothing can cost less than the best, that is the choice.
+    PackCost Bound = Least(Next, D);
     for (bool Pairs : {false, true}) {
       for (int First : Choices(Next)) {
+        if (!(Bound < BestCost))
+          break;
         Items[Next].Template = First;
         Dispersal Bundle = D;
         size_t Second = Next + Pack(Next, Items.size(), Bundle);
         if (Second == Next || (Pairs && Second >= Horizon))
           continue;
         if (!Pairs) {
-          Dispersal Cost;
-          if (Try(First, Cost) && Cost < BestCost) {
+          if (Try(First, BestCost))
             Best = First;
-            BestCost = Cost;
-          }
           continue;
         }
         auto Seen = find_if(Thens, [&](const Then &T) {
@@ -532,15 +769,21 @@ static Dispersal plan(MutableArrayRef<Item> Items, Dispersal D) {
           Items[Second].Template = Seconds[1];
           Dispersal Head = D;
           unsigned Taken = Pack(Next, Horizon, Head);
-          Dispersal Least = Dispersal::worst();
-          for (int Template : drop_begin(Seconds)) {
+          // Where no template can cost less than the best so far, the
+          // least does not matter.
+          PackCost LeastThen = PackCost::worst();
+          if (Taken == 0 || !(Least(Next + Taken, Head) < BestCost))
+            Seconds.clear();
+          else
+            Seconds.erase(Seconds.begin());
+          for (int Template : Seconds) {
             Items[Second].Template = Template;
             Dispersal Cost = Head;
-            if (Taken != 0 && Rest(Next + Taken, Cost) && Cost < Least)
-              Least = Cost;
+            if (Rest(Next + Taken, Cost) && Cost.cost() < LeastThen)
+              LeastThen = Cost.cost();
           }
           Items[Second].Template = -1;
-          Thens.push_back({Second, Bundle, Least});
+          Thens.push_back({Second, Bundle, LeastThen});
           Seen = std::prev(Thens.end());
         }
         if (Seen->Least < BestCost) {
@@ -553,7 +796,7 @@ static Dispersal plan(MutableArrayRef<Item> Items, Dispersal D) {
     Items[Next].Template = Best;
     Next += Pack(Next, Items.size(), D);
   }
-  return D;
+  return !Limit || D.cost() < *Limit;
 }
 
 /// The slot units of \p MI, or 0 if the packing does not model it.
@@ -872,10 +1115,12 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
   // The dispersal before the run. A group left open where a block falls
   // through to a label continues in the block's first bundle.
   Dispersal Before;
+  // The registers of the items, which stay in place.
+  std::deque<ItemRegs> AllRegs;
   auto PlanRun = [&] {
     if (Run.empty())
       return;
-    Before = plan(Run, Before);
+    plan(Run, Before, Sizes);
     for (const Item &It : Run)
       if (It.Template != -1) {
         Templates[It.MI] = It.Template;
@@ -929,16 +1174,18 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
             MI.isConditionalBranch(),
             MI.getAsmPrinterFlag(IA64::StopAfter)};
     It.SM = &SM;
+    ItemRegs &Regs = AllRegs.emplace_back();
+    It.Regs = &Regs;
     for (const MachineOperand &MO : MI.explicit_operands()) {
       if (!MO.isReg() || !MO.getReg() || MO.getReg() == IA64::P0)
         continue;
       unsigned Op = MO.getOperandNo();
       if (MO.readsReg()) {
-        It.Reads.push_back({MO.getReg(), Op});
+        Regs.Reads.push_back({MO.getReg(), Op});
       } else if (MO.isDef() && !MO.isDead()) {
         unsigned Latency = SlowestRead(MI, Op);
         if (Latency > 1)
-          It.SlowDefs.push_back({MO.getReg(), Op, Latency});
+          Regs.SlowDefs.push_back({MO.getReg(), Op, Latency});
       }
     }
     return It;
@@ -1070,39 +1317,56 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
                     return MI.getOpcode() == IA64::BR_CTOP;
                   });
     unsigned GRs = MF.getInfo<IA64MachineFunctionInfo>()->getRotatingGRs();
+    DenseMap<const MachineInstr *, const ItemRegs *> RotatedRegs;
+    if (Kernel) {
+      for (const Item &It : Items) {
+        ItemRegs &Regs = AllRegs.emplace_back(*It.Regs);
+        for (auto &[Reg, Op] : Regs.Reads)
+          Reg = rotated(Reg, GRs);
+        for (ItemRegs::SlowDef &D : Regs.SlowDefs)
+          D.Reg = rotated(D.Reg, GRs);
+        RotatedRegs[It.MI] = &Regs;
+      }
+    }
     // The cost of the instructions from Begin to End, and of the groups
-    // before and after them.
-    auto CostAround = [&](unsigned Begin, unsigned End) {
+    // before and after them, or nothing if that is no less than Limit. Start,
+    // if any, is for calls between which only those from Begin to End change.
+    auto CostAround = [&](unsigned Begin, unsigned End, const PackCost *Limit,
+                          PlanStart *Start) -> std::optional<PackCost> {
+      Dispersal D;
       if (Kernel) {
         SmallVector<Item, 32> Window(Items.begin(), Items.end());
-        for (Item &It : Window) {
-          for (auto &[Reg, Op] : It.Reads)
-            Reg = rotated(Reg, GRs);
-          for (Item::SlowDef &D : It.SlowDefs)
-            D.Reg = rotated(D.Reg, GRs);
-        }
+        for (Item &It : Window)
+          It.Regs = RotatedRegs.lookup(It.MI);
         Window.append(Items.begin(), Items.end());
-        return plan(Window, Dispersal());
+        if (!plan(Window, D, Sizes, Limit))
+          return std::nullopt;
+        return D.cost();
       }
       // A result from a few groups before may still stall this one, as a
       // multimedia op's takes three cycles to reach an ALU, and the stall
       // delays what issues before it in its cycle. Looking further back
       // costs compile time and measured no better.
-      for (unsigned Before = 0; Before != 3 && Begin != 0; ++Before) {
-        --Begin;
-        while (Begin != 0 && !Items[Begin - 1].Stop)
-          --Begin;
+      unsigned First = Begin;
+      for (unsigned Before = 0; Before != 3 && First != 0; ++Before) {
+        --First;
+        while (First != 0 && !Items[First - 1].Stop)
+          --First;
       }
       while (End != Items.size() && !Items[End].Stop)
         ++End;
       End = std::min<unsigned>(End + 1, Items.size());
-      SmallVector<Item, 16> Window;
-      if (Begin == 0)
+      SmallVector<Item, 32> Window;
+      if (First == 0)
         Window.append(Run.begin() + OpenStart, Run.end());
-      Window.append(Items.begin() + Begin, Items.begin() + End);
+      if (Start)
+        Start->Same = Window.size() + Begin - First;
+      Window.append(Items.begin() + First, Items.begin() + End);
       if (End == Items.size())
         Window.append(Next.begin(), Next.begin() + NextMid);
-      return plan(Window, Dispersal());
+      if (!plan(Window, D, Sizes, Limit, Start))
+        return std::nullopt;
+      return D.cost();
     };
     auto Rotate = [&](unsigned From, unsigned To) {
       auto Move = [&](auto &V) {
@@ -1125,22 +1389,33 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
       // The stop goes with whatever ends up last.
       bool Stop = Items[End - 1].Stop;
       Items[End - 1].Stop = false;
-      // The search comes back to orders it has costed.
-      std::map<SmallVector<const MachineInstr *, 16>, Dispersal> Costed;
-      auto Evaluate = [&] {
+      // The search comes back to orders it has costed. One that cost no less
+      // than the best at the time is kept with that instead.
+      struct Known {
+        PackCost Cost;
+        bool Exact;
+      };
+      std::map<SmallVector<const MachineInstr *, 16>, Known> Costed;
+      PlanStart Start;
+      // The cost of the order, or nothing if that is no less than Limit.
+      auto Evaluate = [&](const PackCost *Limit) -> std::optional<PackCost> {
         SmallVector<const MachineInstr *, 16> Order;
         for (unsigned I = Begin; I != End; ++I)
           Order.push_back(Items[I].MI);
         auto [It, New] = Costed.try_emplace(Order);
-        if (New) {
+        Known &K = It->second;
+        if (New || (!K.Exact && (!Limit || K.Cost < *Limit))) {
           Items[End - 1].Stop = Stop;
-          It->second = CostAround(Begin, End);
+          std::optional<PackCost> Cost = CostAround(Begin, End, Limit, &Start);
           Items[End - 1].Stop = false;
+          K = {Cost ? *Cost : *Limit, Cost.has_value()};
         }
-        return It->second;
+        if (Limit && !(K.Cost < *Limit))
+          return std::nullopt;
+        return K.Cost;
       };
       // Move one instruction at a time while that costs less.
-      auto Climb = [&](Dispersal Current) {
+      auto Climb = [&](PackCost Current) {
         bool Improved = true;
         for (unsigned Round = 0; Improved && Round != 4; ++Round) {
           Improved = false;
@@ -1165,9 +1440,8 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
               if (!Legal)
                 continue;
               Rotate(From, To);
-              Dispersal Cost = Evaluate();
-              if (Cost < Current) {
-                Current = Cost;
+              if (std::optional<PackCost> Cost = Evaluate(&Current)) {
+                Current = *Cost;
                 Improved = true;
                 ++NumMoved;
                 break;
@@ -1187,7 +1461,7 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
           return Items[I].MI != Original[I - Begin].MI;
         });
       };
-      Dispersal Current = Climb(Evaluate());
+      PackCost Current = Climb(*Evaluate(nullptr));
       // Moving one instruction at a time cannot fill a bundle that takes
       // moving two. Search again from an order that fills bundles, and keep
       // that where it ends up costing less. The instructions from the first
@@ -1211,7 +1485,7 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
           Items[Begin + P] = Original[K];
           Attached[Begin + P] = OriginalAttached[K];
         }
-        Dispersal Seeded = Climb(Evaluate());
+        PackCost Seeded = Climb(*Evaluate(nullptr));
         if (Seeded < Current) {
           Current = Seeded;
           ++NumSeeded;
@@ -1237,7 +1511,7 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
       unsigned End = Groups[G + 1].second;
       if (Groups[G + 1].first != Mid)
         continue;
-      Dispersal Current = CostAround(Begin, End);
+      PackCost Current = *CostAround(Begin, End, nullptr, nullptr);
       // Move the instruction at From to To, with the first group ending
       // before NewMid, and keep that if it costs less.
       // The first group may move entirely into the second where it
@@ -1261,9 +1535,9 @@ bool IA64PackGroups::runOnMachineFunction(MachineFunction &MF) {
       };
       auto Try = [&](unsigned From, unsigned To, unsigned NewMid) {
         auto [FirstStop, SecondStop] = Apply({From, To, NewMid});
-        Dispersal Cost = CostAround(Begin, End);
-        if (Cost < Current) {
-          Current = Cost;
+        if (std::optional<PackCost> Cost =
+                CostAround(Begin, End, &Current, nullptr)) {
+          Current = *Cost;
           Best = Move{From, To, NewMid};
         }
         StopBefore(NewMid) = false;
